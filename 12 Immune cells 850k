@@ -1,0 +1,248 @@
+# ==== RESET ====
+rm(list = c("B","bet","cp")); gc()
+
+library(data.table)
+library(EpiDISH)
+
+beta_path <- "allbeta_with_HHID.csv"
+slim_path <- "allbeta_with_HHID_SLIM.csv"
+
+# 1) reference (pick ONE)
+data(cent12CT.m)   # 12-cell for EPIC
+ref <- cent12CT.m
+ref_cpgs <- rownames(ref)
+
+# 2) make SLIM with CORRECT awk (note: FNR==1 keeps the header)
+ref_list <- tempfile(fileext = ".txt"); writeLines(ref_cpgs, ref_list, useBytes = TRUE)
+
+cmd <- sprintf(
+  "LC_ALL=C awk -F, 'FNR==NR{a[$1];next} FNR==1 || ($1 in a)' %s %s > %s",
+  shQuote(ref_list), shQuote(beta_path), shQuote(slim_path)
+)
+status <- system(cmd)
+stopifnot(status == 0)
+
+
+
+# Read with header = TRUE, don't sanitize names
+B <- fread(
+  slim_path,
+  header = TRUE,
+  data.table = FALSE,
+  na.strings = c("", "NA"),
+  check.names = FALSE,
+  strip.white = TRUE
+)
+
+# Compare header token count vs columns
+hdr_tokens <- strsplit(first_line, ",", fixed = TRUE)[[1]]
+cat("length(header) =", length(hdr_tokens), " ; ncol(B) =", ncol(B), "\n")
+if (length(hdr_tokens) != ncol(B)) stop("Header/column mismatch — SLIM likely malformed.")
+
+# First column = probe IDs -> rownames banao, drop karo
+stopifnot(ncol(B) >= 2)
+rownames(B) <- B[[1]]
+B <- B[, -1, drop = FALSE]
+
+# Numeric coercion (safe, in place)
+for (j in seq_len(ncol(B))) if (!is.double(B[[j]])) storage.mode(B[[j]]) <- "double"
+B <- as.matrix(B)
+
+# Verify: ab HHIDs hone chahiye, decimals nahi
+head(colnames(B), 10)
+dim(B)
+
+#####################################################################################################################################################
+# shared CpG
+#####################################################################################################################################################
+library(matrixStats)
+
+common <- intersect(rownames(B), rownames(ref))
+bet <- B[common, , drop = FALSE]
+ref_sub <- ref[common, , drop = FALSE]
+
+
+# 2) counts & coverage
+n_common <- length(common)
+cat("Common CpGs:", n_common, "\n")
+cat("Pct of B covered by ref:",  round(100*n_common / nrow(B),   2), "%\n")
+cat("Pct of ref covered by B:",  round(100*n_common / nrow(ref), 2), "%\n")
+
+#####################################################################################################################################################
+# IMPUTATION:   fast median impute
+#####################################################################################################################################################
+# 3) IMPUTATION (row-median) — 
+# fast median impute
+na_cells <- sum(is.na(bet))
+if (na_cells > 0) {
+  row_med <- matrixStats::rowMedians(bet, na.rm = TRUE)
+  miss <- which(rowSums(is.na(bet)) > 0)
+  for (i in miss) bet[i, is.na(bet[i, ])] <- row_med[i]
+}
+bet[bet < 0] <- 0; bet[bet > 1] <- 1
+
+#####################################################################################################################################################
+#MAKING THE SURROGATES BY DECONVOLUTION USING EPIC REFRENCE
+# deconvolution
+#####################################################################################################################################################
+# deconvolution
+res <- EpiDISH::epidish(beta.m = bet, ref.m = ref_sub, method = "RPC")
+cell_prop <- res$estF
+if (ncol(cell_prop) == ncol(bet)) cell_prop <- t(cell_prop)
+cell_prop <- as.data.frame(cell_prop)
+cell_prop$sample_id <- colnames(bet)   # <-- ab yahan HHIDs aayenge
+
+# tidy + save
+cell_prop <- cell_prop[, c("sample_id", setdiff(names(cell_prop), "sample_id"))]
+data.table::fwrite(cell_prop, "cell_proportions_epic850.csv")
+
+
+# SANITY CEHCK
+cp <- data.table::fread("cell_proportions_epic850.csv")
+head(cp$sample_id, 10)    # should show HHIDs (not V10 / decimals)
+summary(rowSums(cp[, -1, with = FALSE]))  # ~1
+
+
+#####################################################################################################################################################
+### QUICK VISUAL CHCEKS
+#####################################################################################################################################################
+library(data.table)
+library(ggplot2)
+
+# cp ko data.table banao (sample_id + cell columns)
+cp <- as.data.table(cp)
+
+# 12-cell ka fixed order (jo columns present hain sirf wahi rakho)
+ord <- c("CD4Tnv","CD4Tmem","Treg",
+         "CD8Tnv","CD8Tmem",
+         "Bnv","Bmem",
+         "NK","Neu","Eos","Baso","Mono")
+ord <- ord[ord %in% names(cp)]
+
+# Long format without tidyr
+cp_long <- melt(cp[, c("sample_id", ord), with = FALSE],
+                id.vars = "sample_id",
+                variable.name = "cell",
+                value.name = "fraction")
+
+# factor levels lock karo (consistent order/colors)
+cp_long[, cell := factor(cell, levels = ord)]
+
+# (A) Boxplot
+p_box <- ggplot(cp_long, aes(x = reorder(cell, fraction, median), y = fraction)) +
+  geom_boxplot(outlier.size = 0.6, width = 0.7, color = "#4b5563", fill = "#c7d2fe") +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 1), expand = expansion(mult = c(0.01, 0.02))) +
+  labs(x = NULL, y = "Estimated fraction (0–1)",
+       title = "DNAm-estimated cell fractions (boxplot)") +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.minor = element_blank())
+
+# (B) Stacked bars for first N samples
+N <- 40
+subset_ids <- cp$sample_id[seq_len(min(N, nrow(cp)))]
+cp_sub <- cp_long[sample_id %in% subset_ids]
+cp_sub[, sample_id := factor(sample_id, levels = subset_ids)]
+
+# palette (present cells only)
+pal_all <- c(
+  CD4Tnv="#1b9e77", CD4Tmem="#66a61e", Treg="#b2df8a",
+  CD8Tnv="#1f78b4", CD8Tmem="#a6cee3",
+  Bnv="#e6ab02", Bmem="#ffd166",
+  NK="#fb9a99", Neu="#bc80bd", Eos="#fdae61", Baso="#f46d43", Mono="#80b1d3"
+)
+pal <- pal_all[levels(cp_long$cell)]
+
+p_stack <- ggplot(cp_sub, aes(sample_id, fraction, fill = cell)) +
+  geom_col(width = 0.95, color = "white", size = 0.1) +
+  scale_fill_manual(values = pal, drop = FALSE, guide = guide_legend(ncol = 2)) +
+  scale_y_continuous(labels = function(x) paste0(round(x*100), "%"),
+                     expand = expansion(mult = c(0, 0.02))) +
+  labs(x = "Sample", y = "Fraction",
+       title = sprintf("Stacked fractions (first %d samples)", length(subset_ids)),
+       fill = "Cell") +
+  theme_minimal(base_size = 12) +
+  theme(axis.text.x = element_text(angle = 90, vjust = 0.5, hjust = 1),
+        panel.grid.minor = element_blank())
+
+print(p_box)
+print(p_stack)
+
+# Optional: save
+if (!dir.exists("results")) dir.create("results")
+ggsave("results/cell_fractions_boxplot.png", p_box, width = 7, height = 5, dpi = 300)
+ggsave("results/cell_fractions_stacked_firstN.png", p_stack, width = 9, height = 5.5, dpi = 300)
+
+
+#1Boxplots per cell type (the most standard)
+
+#→ each box = cell type, y-axis = fraction
+
+# Already done! The boxplot from before is perfect for publication.
+# You can polish:
+p_box + 
+  theme_classic(base_size = 14) +
+  labs(title = NULL, y = "DNAm-estimated proportion") +
+  theme(
+    axis.text.y = element_text(face = "bold", size = 12),
+    axis.title.x = element_blank()
+  )
+
+
+ord <- rev(c("Neu","CD8Tmem","NK","Mono","CD4Tmem","CD4Tnv",
+             "Treg","Baso","Bnv","Bmem","Eos","CD8Tnv"))
+
+boxplot.data <- split(as.numeric(as.matrix(cp[, ord, with = FALSE])),
+                      rep(ord, each = nrow(cp)))
+png("cell_fractions_boxplot_pub.png", width = 7, height = 5, units = "in", res = 600)
+boxplot(boxplot.data,
+        horizontal = TRUE,
+        col = "#bcd2ff",
+        border = "#333333",
+        las = 1,
+        ylim = c(0, 1),
+        ylab = "",
+        xlab = "Estimated DNAm fraction",
+        main = "",
+        cex.axis = 1.2,
+        cex.lab = 1.3,
+        outline = TRUE)
+
+box(lwd = 1.2)
+
+library(data.table)
+
+# calculate mean and sd
+summary_dt <- data.table(
+  cell = names(cp)[-1],
+  mean = sapply(cp[, -1], mean),
+  sd   = sapply(cp[, -1], sd)
+)
+
+# reorder by mean descending
+summary_dt <- summary_dt[order(mean, decreasing = TRUE)]
+
+# base R barplot + error bars
+par(mar = c(4.5, 6, 1, 1))  # wider left margin for labels
+
+bar_positions <- barplot(summary_dt$mean,
+                         names.arg = summary_dt$cell,
+                         horiz = TRUE,
+                         las = 1,
+                         col = "#75aadb",
+                         border = NA,
+                         xlab = "Mean DNAm-estimated fraction",
+                         xlim = c(0, max(summary_dt$mean + summary_dt$sd) * 1.1),
+                         cex.names = 1.1,
+                         cex.axis = 1.1,
+                         cex.lab = 1.2)
+
+# error bars (±1 SD)
+segments(x0 = summary_dt$mean - summary_dt$sd,
+         y0 = bar_positions,
+         x1 = summary_dt$mean + summary_dt$sd,
+         y1 = bar_positions,
+         lwd = 2, col = "black")
+
+box(lwd = 1)
+
